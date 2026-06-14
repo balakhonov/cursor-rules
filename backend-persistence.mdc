@@ -1,0 +1,106 @@
+---
+description: ZIO backend — DBRun, транзакции, Flyway, Chimney, repo tests
+globs: invest-persistence/**,invest-services/platform/00-core/**
+alwaysApply: false
+---
+
+# Backend Persistence Rules
+
+## DBRun
+
+`DBRun[A] = Kleisli[Task, Transaction, A]` — описывает работу с БД без привязки к JDBC.
+
+- Repository методы возвращают `DBRun[A]`
+- Комбинация: `for` / `flatMap` / `*>`
+- `DBRun.pure(a)` — без SQL
+
+## RunTransaction vs Dao
+
+| | Dao | RunTransaction |
+|---|-----|----------------|
+| Где | `00-core/persistence` | `01-api/services` |
+| Как | `ga.transact(xa)` | `run(ga)` |
+| Tracing | нет | `RunTransaction.doobie(xa, tracing)` |
+| Тесты | mock xa или stub repo | `RunTransaction.testKleisliOnly` |
+
+```scala
+// Dao
+case class NewsDao(repo: Repositories, xa: DoobiePostgresJdbcContext):
+  def list(from: Option[LocalDateTime]): Task[List[News]] =
+    repo.newsRepo.list(from).transact(xa)
+
+// API service — несколько repo в одной транзакции
+override def listBots(accountId: AccountID): Task[BotsListResponseDto] =
+  for
+    account <- run(repo.accountRepo.get(accountId))
+    bots    <- run(repo.botRepo.list(accountId.some))
+  yield toDto(account, bots)
+```
+
+Production wiring: `RunTransaction.doobie(xa, tracing)` в `UserManagementService.live`.
+
+## Chimney mapping
+
+В `postgres.scala` — extension для каждой сущности:
+
+```scala
+implicit class RichUserMapping(item: mappings.User):
+  def model: User = item.into[User].transform
+implicit class RichUserModel(item: User):
+  def mapping: mappings.User = item.into[mappings.User].transform
+```
+
+- SQL читает/пишет `mappings.*`
+- Repository возвращает `model.*` через `.model`
+- Insert/update использует `element.mapping`
+
+## Flyway migrations
+
+- Путь: `invest-persistence/postgres/src/main/resources/db/migration/`
+- Именование: `V0XX__snake_case_description.sql` (напр. `V005__lot_bot_id_and_bot_history.sql`)
+- Порядок: только увеличивать номер версии
+- Новая таблица → mapping (`derives Read, Write`) → model → repository
+
+## Repository impl структура
+
+```scala
+case class UserRepositoryImpl(xa: DoobiePostgresJdbcContext) extends UserRepository
+
+object DoobieUserRepository:
+  private[repository] val table = Frags.table[mappings.User]("users")
+  private[repository] val col = Frags.columns[mappings.User]
+  def findSql(id: UserID): Query0[mappings.User] = sql"""...""".query[mappings.User]
+```
+
+SQL — в companion object репозитория; impl — только `DBRun` логика.
+
+## Repository test
+
+```scala
+object UserRepositoryImplSpec extends PostgresRepositorySpecSupport:
+
+  private final case class Ctx(userRepo: UserRepositoryImpl, xa: DoobiePostgresJdbcContext)
+
+  private val layer = postgresTestLayer() { db =>
+    Ctx(UserRepositoryImpl(db.xa), db.xa)
+  }
+
+  def spec = suite("UserRepositoryImpl")(
+    test("insert and findById") {
+      for
+        ctx <- ZIO.service[Ctx]
+        user = sampleUser()
+        _    <- ctx.userRepo.insert(user).transact(ctx.xa)
+        found <- ctx.userRepo.findById(user.id).transact(ctx.xa)
+      yield assert(found)(isSome(equalTo(user)))
+    },
+  ).provideLayerShared(layer)
+```
+
+`PostgresRepositorySpecSupport` поднимает postgres:16-alpine, прогоняет Flyway, даёт `DoobiePostgresJdbcContext`.
+
+## Ошибки из persistence
+
+- `findById` → `DBRun[Option[A]]` (не found = None)
+- `getById` → `DBRun[A]` с exception если None (использовать осознанно)
+- HTTP-маппинг NotFound/BadRequest — в Handler, не в Repository

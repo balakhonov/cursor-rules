@@ -1,0 +1,125 @@
+---
+description: ZIO backend — модули, слои, правила, checklist, anti-patterns
+globs: invest-services/platform/**,invest-persistence/**,invest-domain/**
+alwaysApply: false
+---
+
+# ZIO Backend Architecture Rules
+
+SBT, Scala 3, ZIO HTTP, Doobie. **Как писать код** — здесь. **Что должен делать API** — в `busineslogic.mdc`.
+
+См. также: `backend-examples.mdc` (шаблон User CRUD), `backend-persistence.mdc` (БД, транзакции, миграции).
+
+## SBT-модули
+
+| Логический модуль | Invest Platform | Содержимое |
+|-------------------|-----------------|------------|
+| `00-domain` | `invest-domain` | opaque types, value objects |
+| `01-protocol` | `00-protocol` | DTO, Circe codecs |
+| `01-persistence` | `invest-persistence/model` | models, repository traits, `DBRun` |
+| `02-core` | `00-core` | сервисы, DAO, ZLayer |
+| `03-persistence-doobie` | `invest-persistence/postgres` | mappings, repository impl |
+| `04-server-api` | `01-api` | app, `ApiRoutes`, handlers, API services |
+| `04-server-jobs` | `01-jobs` | фоновые HTTP-задачи |
+| `04-server-*` | `01-events-processor`, `01-notifications`, … | другие процессы |
+| `04-scripts` | `02-scripts` | CLI; зависит только от core |
+
+## Поток данных
+
+```
+Route → Handler → Service → (Dao | RunTransaction) → Repository → SQL
+```
+
+| Слой | Где | HTTP? |
+|------|-----|-------|
+| Route | `controllers/ApiRoutes` | да |
+| Handler | `handlers/*/` | да |
+| Service | `api/services` или `00-core/service` | нет |
+| Dao | `00-core/persistence` | нет |
+| RunTransaction | обёртка над `DBRun.transact` | нет |
+| Repository | `invest-persistence` | нет |
+
+**Запреты:** Handler → no doobie/Repositories/Dao; Repository → no DTO/`zio.http`; Service → no `Request`/`Response`.
+
+**Доступ к БД:**
+- **Dao** — core/jobs/sync: `repo.*.transact(xa)` → `Task`
+- **RunTransaction** — API services: `run(repo.*)` → `Task` с tracing
+- Repository возвращает **`DBRun[A]`**, не `Task[A]`
+
+## Типы данных
+
+| Тип | Пакет | Пример |
+|-----|-------|--------|
+| Domain VO | `invest.domain` | `UserID`, `Email` |
+| Persistence model | `persistence.model` | `User` |
+| Doobie mapping | `persistence.postgres.mappings` | `mappings.User` |
+| DTO | `proto.dto` | `UserDto` |
+
+Цепочка: SQL → `mappings.User` → `.model` → `persistence.model.User` → service → `UserDto` (UUID/String в JSON).
+
+## Правила
+
+1. Handler: parse query/body → DTO → service → JSON/status.
+2. Service: domain/persistence models + DTO; без HTTP.
+3. ZLayer везде: `trait` + `object.live` + `private def make`.
+4. Routes — одна строка на endpoint; все пути только в `ApiRoutes`.
+5. Один `*Routes` на сервер; handlers — в `handlers/<domain>/`.
+6. DTO: `derives Codec.AsObject`, суффикс `Dto`, пакет `proto/dto`.
+7. JSON body: `com.balakhonov.validation.codes.Codec.parse[A](body)`.
+8. Production не подгоняется под тесты; в тестах — stubs + `RunTransaction.testKleisliOnly`.
+
+## Конвенции имён
+
+| Артефакт | Имя |
+|----------|-----|
+| Handler | `UserHandler` |
+| API service | `UserManagementService` |
+| Core service | `UserSyncService` |
+| DAO | `UserDao` |
+| Repository | `UserRepository` / `UserRepositoryImpl` |
+| Request DTO | `CreateUserRequestDto` |
+| Response DTO | `UserDto`, `UsersListResponseDto` |
+
+## Регистрация нового endpoint
+
+1. `ApiHandlers` — поле `userHandler: UserHandler`
+2. `ApiHandlers.make(...)` — передать handler
+3. `ApiHandlersLayer.live` — обновить arity `fromFunction`
+4. `ApiRoutes` — route-строки
+5. `RunTradePlatform` (или `layers`) — `UserHandler.live`, `UserManagementService.live`
+6. `RepositoriesImpl` — если новый repo
+
+## Checklist: новая сущность
+
+- [ ] Flyway migration `V0XX__*.sql`
+- [ ] Domain types (если нужны новые ID/VO)
+- [ ] `persistence.model.User` + `mappings.User` + `.model`/`.mapping`
+- [ ] `UserRepository` trait + `UserRepositoryImpl`
+- [ ] `Repositories` + `RepositoriesImpl`
+- [ ] `UserDao` (core) или `RunTransaction` (API)
+- [ ] DTO request/response
+- [ ] `UserManagementService` + `UserHandler`
+- [ ] `ApiHandlers` + `ApiRoutes` + ZLayer wiring
+- [ ] Tests: repo spec / service spec / handler spec
+
+## Anti-patterns
+
+| ❌ | ✅ |
+|----|-----|
+| SQL или `Repositories` в Handler | Handler → Service |
+| DTO в Repository | Repository → persistence model |
+| `Task` в Repository trait | `DBRun[A]` |
+| Optional deps в `make()` ради тестов | Explicit deps + stubs |
+| Routes вне `ApiRoutes` | Один `ApiRoutes` |
+| `Response`/`Request` в Service | DTO + domain types |
+| Прямой `.transact(xa)` в API service | `RunTransaction` |
+
+## Тестирование
+
+- **Handler:** mock service → status + JSON body
+- **Service:** `RunTransaction.testKleisliOnly` + stub `Repositories`
+- **Repository:** `PostgresRepositorySpecSupport` + testcontainers
+
+## Пагинация (стандарт platform)
+
+Query `limit` (default 30, max 100) + `offset` (default 0). Response с `hasMore` если записей ровно `limit`.

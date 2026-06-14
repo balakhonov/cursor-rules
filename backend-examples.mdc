@@ -1,0 +1,216 @@
+---
+description: ZIO backend — эталонный шаблон User CRUD по всем слоям
+globs: invest-services/platform/**,invest-persistence/**,invest-domain/**
+alwaysApply: false
+---
+
+# Backend Examples: User CRUD
+
+Эталонный скелет **новой** сущности. Пакеты — как в Invest Platform.
+
+> Существующий `User`/`UserRepository` в проекте — read-only (list/get). Методы insert/update/delete здесь — целевой паттерн для нового CRUD.
+
+## 1. Domain (`invest-domain`)
+
+```scala
+package com.balakhonov.invest.domain
+
+import java.util.UUID
+
+package object domain:
+  opaque type Email <: String = String
+  object Email extends DefaultStringSubType[Email] with NoneEmptyString[Email]
+
+  opaque type UserID <: UUID = UUID
+  object UserID extends DefaultUUIDSubType[UserID]
+```
+
+## 2. Persistence model (`invest-persistence/model`)
+
+```scala
+package com.balakhonov.persistence.model
+
+import java.time.LocalDateTime
+import com.balakhonov.invest.domain.*
+
+case class User(
+    id: UserID,
+    email: Email,
+    displayName: String,
+    isActive: Boolean,
+    createdAt: LocalDateTime,
+  )
+```
+
+## 3. Repository trait
+
+```scala
+package com.balakhonov.persistence.repository
+
+import com.balakhonov.invest.domain.UserID
+import com.balakhonov.persistence.DBRun
+import com.balakhonov.persistence.model.User
+
+trait UserRepository:
+  def list(): DBRun[List[User]]
+  def findById(id: UserID): DBRun[Option[User]]
+  def insert(user: User): DBRun[Unit]
+  def update(user: User): DBRun[Unit]
+  def delete(id: UserID): DBRun[Unit]
+```
+
+## 4. Doobie mapping + impl (`invest-persistence/postgres`)
+
+```scala
+// mappings/User.scala
+package com.balakhonov.persistence.postgres.mappings
+private[postgres] case class User(...) derives Read, Write
+
+// repository/UserRepositoryImpl.scala
+case class UserRepositoryImpl(xa: DoobiePostgresJdbcContext) extends UserRepository:
+  override def findById(id: UserID): DBRun[Option[User]] =
+    findSql(id).option.map(_.map(_.model))
+  override def insert(user: User): DBRun[Unit] =
+    insertSql(user.mapping).run.void
+
+// postgres.scala — Chimney extensions
+implicit class RichUserMapping(item: mappings.User):
+  def model: model.User = item.into[model.User].transform
+implicit class RichUserModel(item: model.User):
+  def mapping: mappings.User = item.into[mappings.User].transform
+```
+
+## 5. Repositories aggregate
+
+```scala
+// Repositories.scala — добавить val userRepo: UserRepository
+// RepositoriesImpl.scala — userRepo = UserRepositoryImpl(db.ctx2)
+```
+
+## 6. DAO (`00-core/persistence`) — для core/jobs
+
+```scala
+case class UserDao(repo: Repositories, xa: DoobiePostgresJdbcContext):
+  def findById(id: UserID): Task[Option[User]] =
+    repo.userRepo.findById(id).transact(xa)
+// Daos.scala — добавить userDao: UserDao
+```
+
+## 7. DTO (`00-protocol/dto`)
+
+```scala
+package com.balakhonov.invest.proto.dto
+
+import java.util.UUID
+import io.circe.Codec
+
+final case class UserDto(id: UUID, email: String, displayName: String, isActive: Boolean)
+    derives Codec.AsObject
+final case class CreateUserRequestDto(email: String, displayName: String)
+    derives Codec.AsObject
+final case class UpdateUserRequestDto(displayName: Option[String], isActive: Option[Boolean])
+    derives Codec.AsObject
+final case class UsersListResponseDto(items: List[UserDto])
+    derives Codec.AsObject
+```
+
+## 8. Service (`01-api/services`)
+
+```scala
+trait UserManagementService:
+  def list(): Task[UsersListResponseDto]
+  def get(id: UserID): Task[UserDto]
+  def create(dto: CreateUserRequestDto): Task[UserDto]
+  def update(id: UserID, dto: UpdateUserRequestDto): Task[Unit]
+  def delete(id: UserID): Task[Unit]
+
+object UserManagementService:
+  val live: ZLayer[Repositories & RunTransaction, Nothing, UserManagementService] =
+    ZLayer.fromFunction(make(_, _))
+
+  private def make(repo: Repositories, run: RunTransaction): UserManagementService =
+    new UserManagementService:
+      override def list(): Task[UsersListResponseDto] =
+        run(repo.userRepo.list()).map(users => UsersListResponseDto(users.map(toDto)))
+
+      override def get(id: UserID): Task[UserDto] =
+        run(repo.userRepo.findById(id)).flatMap:
+          case Some(user) => ZIO.succeed(toDto(user))
+          case None       => ZIO.fail(new NoSuchElementException(s"User $id not found"))
+
+      override def create(dto: CreateUserRequestDto): Task[UserDto] =
+        val user = User(
+          id = UserID.random(),
+          email = Email(dto.email),
+          displayName = dto.displayName,
+          isActive = true,
+          createdAt = LocalDateTime.now(),
+        )
+        run(repo.userRepo.insert(user)).as(toDto(user))
+
+      private def toDto(u: User): UserDto =
+        UserDto(u.id: UUID, u.email, u.displayName, u.isActive)
+```
+
+## 9. Handler (`01-api/handlers/users`)
+
+```scala
+trait UserHandler:
+  def list(req: Request): UIO[Response]
+  def get(id: UUID, req: Request): UIO[Response]
+  def create(req: Request): UIO[Response]
+  def update(id: UUID, req: Request): UIO[Response]
+  def delete(id: UUID, req: Request): UIO[Response]
+
+object UserHandler:
+  val live: URLayer[UserManagementService, UserHandler] =
+    ZLayer.fromFunction(make(_))
+
+  private def make(service: UserManagementService): UserHandler =
+    new UserHandler:
+      override def list(req: Request): UIO[Response] =
+        service.list()
+          .map(dto => Response.json(dto.asJson.noSpaces))
+          .catchAll(th => ZIO.succeed(Response.error(Status.BadRequest, th.getMessage)))
+
+      override def get(id: UUID, req: Request): UIO[Response] =
+        service.get(UserID(id))
+          .map(dto => Response.json(dto.asJson.noSpaces))
+          .catchAll(th => ZIO.succeed(Response.error(Status.BadRequest, th.getMessage)))
+
+      override def create(req: Request): UIO[Response] =
+        decode[CreateUserRequestDto](req)
+          .flatMap(service.create)
+          .map(dto => Response.json(dto.asJson.noSpaces))
+          .catchAll(th => ZIO.succeed(Response.error(Status.BadRequest, th.getMessage)))
+
+      private def decode[A: Decoder](req: Request): Task[A] =
+        for
+          body <- req.body.asString
+          dto  <- Codec.parse[A](body)
+        yield dto
+```
+
+## 10. Routes (`controllers/ApiRoutes.scala`)
+
+```scala
+Method.GET    / "api" / "users"              -> handler(userHandler.list(_)),
+Method.GET    / "api" / "users" / uuid("id") -> handler { (id: UUID, req: Request) => userHandler.get(id, req) },
+Method.POST   / "api" / "users"              -> handler(userHandler.create(_)),
+Method.PATCH  / "api" / "users" / uuid("id") -> handler { (id: UUID, req: Request) => userHandler.update(id, req) },
+Method.DELETE / "api" / "users" / uuid("id") -> handler { (id: UUID, req: Request) => userHandler.delete(id, req) },
+```
+
+## 11. Wiring
+
+```scala
+// ApiHandlers — val userHandler: UserHandler
+// ApiHandlers.make(..., userHandler = users)
+// RunTradePlatform / layers:
+RepositoriesImpl.live,
+Daos.live,
+UserManagementService.live,
+UserHandler.live,
+ApiHandlersLayer.live,
+ApiRoutesLayer.live,
+```
